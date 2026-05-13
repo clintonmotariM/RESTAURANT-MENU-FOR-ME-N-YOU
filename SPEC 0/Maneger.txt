@@ -1,0 +1,887 @@
+## Manager Dashboard: Supabase Schema & Backend Architecture
+
+Based on the Manager Dashboard we built (overview metrics, orders management, menu CRUD, staff management, reports, settings), here's the complete Supabase schema and backend services required.
+
+---
+
+### 📊 Entity Relationship Diagram (Manager Context)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                         MANAGER BACKEND SCHEMA                                    │
+├─────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                   │
+│  ┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐            │
+│  │   locations     │     │     staff       │     │  staff_roles    │            │
+│  ├─────────────────┤     ├─────────────────┤     ├─────────────────┤            │
+│  │ id              │────<│ location_id     │     │ id              │            │
+│  │ name            │     │ id              │────<│ name            │            │
+│  │ address         │     │ full_name       │     │ permissions     │            │
+│  │ tax_rate        │     │ role_id         │     │ is_system       │            │
+│  │ currency        │     │ email           │     └─────────────────┘            │
+│  │ timezone        │     │ phone           │                                     │
+│  └─────────────────┘     │ hourly_rate     │                                     │
+│                          │ is_active       │                                     │
+│                          └─────────────────┘                                     │
+│                                   │                                              │
+│                                   │                                              │
+│  ┌─────────────────┐     ┌───────▼─────────┐     ┌─────────────────┐            │
+│  │  staff_shifts   │     │   attendance    │     │  staff_tasks    │            │
+│  ├─────────────────┤     ├─────────────────┤     ├─────────────────┤            │
+│  │ id              │     │ id              │     │ id              │            │
+│  │ staff_id        │────>│ staff_id        │     │ staff_id        │            │
+│  │ shift_date      │     │ shift_id        │     │ task_id         │            │
+│  │ scheduled_start │     │ clock_in        │     │ assigned_date   │            │
+│  │ scheduled_end   │     │ clock_out       │     │ status          │            │
+│  │ actual_start    │     │ total_hours     │     │ completed_at    │            │
+│  │ actual_end      │     │ overtime_hours  │     │ verified_by     │            │
+│  │ status          │     │ late_minutes    │     └─────────────────┘            │
+│  └─────────────────┘     └─────────────────┘                                     │
+│                                                                                   │
+│  ┌─────────────────────────────────────────────────────────────────────────────┐ │
+│  │                        BUSINESS ANALYTICS                                     │ │
+│  ├─────────────────────────────────────────────────────────────────────────────┤ │
+│  │ daily_sales_metrics         hourly_sales           top_selling_items          │ │
+│  │ • date, total_sales         • date, hour          • date, menu_item_id       │ │
+│  │ • orders_count              • sales_amount        • quantity_sold             │ │
+│  │ • avg_order_value           • orders_count        • revenue                   │ │
+│  │ • tax_collected             └─────────────────────┘ • rank                    │ │
+│  └─────────────────────────────────────────────────────────────────────────────┘ │
+│                                                                                   │
+│  ┌─────────────────────────────────────────────────────────────────────────────┐ │
+│  │                        SYSTEM CONFIGURATION                                   │ │
+│  ├─────────────────────────────────────────────────────────────────────────────┤ │
+│  │ system_settings              mpesa_config            email_templates          │ │
+│  │ • key, value, category       • consumer_key         • name, subject          │ │
+│  │ • description                • consumer_secret      • body_html               │ │
+│  │ • is_public                  • passkey              • variables               │ │
+│  └─────────────────────────────────────────────────────────────────────────────┘ │
+│                                                                                   │
+└─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### 📋 Complete SQL Schema (Manager-Specific)
+
+```sql
+-- ============================================================
+-- MANAGER-SPECIFIC SUPABASE SCHEMA
+-- ============================================================
+
+-- ============================================================
+-- 1. STAFF ROLES & PERMISSIONS
+-- ============================================================
+CREATE TABLE staff_roles (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  description TEXT,
+  permissions JSONB NOT NULL DEFAULT '[]',
+  is_system BOOLEAN DEFAULT false,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- Default roles
+INSERT INTO staff_roles (name, display_name, description, permissions, is_system) VALUES
+('waiter', 'Waiter', 'Serves customers and manages tables', 
+ '["view_orders", "update_order_status", "view_assigned_tasks", "complete_tasks"]'::JSONB, true),
+('kitchen', 'Kitchen Staff', 'Prepares food and manages KDS',
+ '["view_kds", "accept_orders", "mark_items_ready", "mark_order_ready", "view_inventory"]'::JSONB, true),
+('cleaning', 'Cleaning Staff', 'Maintains restaurant cleanliness',
+ '["view_tasks", "complete_tasks", "report_issues"]'::JSONB, true),
+('manager', 'Manager', 'Full system access',
+ '["*"]'::JSONB, true),
+('supervisor', 'Shift Supervisor', 'Oversees daily operations',
+ '["view_reports", "manage_staff", "view_all_orders", "void_orders", "manage_menu"]'::JSONB, true);
+
+-- Extend staff table with role_id
+ALTER TABLE staff ADD COLUMN role_id UUID REFERENCES staff_roles(id);
+ALTER TABLE staff ADD COLUMN secondary_role_ids UUID[] DEFAULT '{}';
+ALTER TABLE staff ADD COLUMN emergency_contact TEXT;
+ALTER TABLE staff ADD COLUMN emergency_phone TEXT;
+ALTER TABLE staff ADD COLUMN employment_type TEXT CHECK (employment_type IN ('full_time', 'part_time', 'contract', 'intern'));
+ALTER TABLE staff ADD COLUMN hire_date DATE;
+ALTER TABLE staff ADD COLUMN bank_account TEXT;
+ALTER TABLE staff ADD COLUMN bank_name TEXT;
+ALTER TABLE staff ADD COLUMN kra_pin TEXT;
+ALTER TABLE staff ADD COLUMN nssf_number TEXT;
+ALTER TABLE staff ADD COLUMN nhif_number TEXT;
+
+-- ============================================================
+-- 2. ATTENDANCE TRACKING
+-- ============================================================
+CREATE TABLE attendance (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  staff_id UUID NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  shift_id UUID REFERENCES staff_shifts(id),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  
+  attendance_date DATE NOT NULL,
+  clock_in TIMESTAMPTZ,
+  clock_out TIMESTAMPTZ,
+  
+  total_hours DECIMAL(5,2),
+  overtime_hours DECIMAL(5,2) DEFAULT 0,
+  late_minutes INTEGER DEFAULT 0,
+  early_departure_minutes INTEGER DEFAULT 0,
+  
+  status TEXT DEFAULT 'absent' CHECK (status IN ('present', 'absent', 'late', 'half_day', 'holiday', 'sick', 'leave')),
+  
+  clock_in_method TEXT CHECK (clock_in_method IN ('pin', 'qr', 'manual', 'biometric')),
+  clock_out_method TEXT CHECK (clock_out_method IN ('pin', 'qr', 'manual', 'biometric')),
+  
+  notes TEXT,
+  verified_by UUID REFERENCES staff(id),
+  verified_at TIMESTAMPTZ,
+  
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now(),
+  
+  UNIQUE(staff_id, attendance_date)
+);
+
+CREATE INDEX idx_attendance_staff_id ON attendance(staff_id);
+CREATE INDEX idx_attendance_date ON attendance(attendance_date);
+CREATE INDEX idx_attendance_status ON attendance(status);
+
+-- ============================================================
+-- 3. TASK TEMPLATES (For recurring tasks)
+-- ============================================================
+CREATE TABLE task_templates (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  
+  name TEXT NOT NULL,
+  description TEXT,
+  category TEXT CHECK (category IN ('cleaning', 'maintenance', 'inventory', 'prep', 'closing', 'other')),
+  area TEXT CHECK (area IN ('dining', 'toilet_mens', 'toilet_ladies', 'kitchen', 'storage', 'exterior', 'all')),
+  
+  frequency TEXT CHECK (frequency IN ('daily', 'twice_daily', 'weekly', 'biweekly', 'monthly', 'as_needed')),
+  frequency_config JSONB,
+  
+  estimated_mins INTEGER,
+  priority INTEGER DEFAULT 1,
+  
+  assigned_role_id UUID REFERENCES staff_roles(id),
+  
+  is_active BOOLEAN DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- ============================================================
+-- 4. TASK ASSIGNMENTS (Extended)
+-- ============================================================
+CREATE TABLE task_assignments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  template_id UUID REFERENCES task_templates(id),
+  staff_id UUID NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  assigned_by UUID REFERENCES staff(id),
+  shift_id UUID REFERENCES staff_shifts(id),
+  
+  name TEXT NOT NULL,
+  description TEXT,
+  area TEXT,
+  
+  assigned_date DATE NOT NULL,
+  due_time TIMESTAMPTZ,
+  
+  status TEXT DEFAULT 'pending' CHECK (status IN (
+    'pending', 'in_progress', 'completed', 'skipped', 'overdue', 'cancelled'
+  )),
+  
+  started_at TIMESTAMPTZ,
+  completed_at TIMESTAMPTZ,
+  verified_by UUID REFERENCES staff(id),
+  verified_at TIMESTAMPTZ,
+  
+  completion_photo TEXT,
+  notes TEXT,
+  
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX idx_task_assignments_template ON task_assignments(template_id);
+
+-- ============================================================
+-- 5. SHIFT SCHEDULE TEMPLATES
+-- ============================================================
+CREATE TABLE shift_templates (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  
+  name TEXT NOT NULL,
+  start_time TIME NOT NULL,
+  end_time TIME NOT NULL,
+  break_duration_mins INTEGER DEFAULT 30,
+  
+  days_of_week INTEGER[] DEFAULT '{1,2,3,4,5}',
+  
+  required_staff_count INTEGER DEFAULT 1,
+  required_roles JSONB,
+  
+  is_active BOOLEAN DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- ============================================================
+-- 6. WEEKLY SCHEDULE
+-- ============================================================
+CREATE TABLE weekly_schedules (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  
+  week_start_date DATE NOT NULL,
+  week_end_date DATE NOT NULL,
+  
+  staff_id UUID NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  
+  monday_shift_id UUID REFERENCES staff_shifts(id),
+  tuesday_shift_id UUID REFERENCES staff_shifts(id),
+  wednesday_shift_id UUID REFERENCES staff_shifts(id),
+  thursday_shift_id UUID REFERENCES staff_shifts(id),
+  friday_shift_id UUID REFERENCES staff_shifts(id),
+  saturday_shift_id UUID REFERENCES staff_shifts(id),
+  sunday_shift_id UUID REFERENCES staff_shifts(id),
+  
+  total_scheduled_hours DECIMAL(5,2),
+  
+  created_by UUID REFERENCES staff(id),
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now(),
+  
+  UNIQUE(location_id, week_start_date, staff_id)
+);
+
+-- ============================================================
+-- 7. DAILY SALES METRICS (For Reports)
+-- ============================================================
+CREATE TABLE daily_sales_metrics (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  date DATE NOT NULL,
+  
+  total_sales DECIMAL(12,2) DEFAULT 0,
+  total_orders INTEGER DEFAULT 0,
+  avg_order_value DECIMAL(10,2) DEFAULT 0,
+  
+  cash_sales DECIMAL(12,2) DEFAULT 0,
+  mpesa_sales DECIMAL(12,2) DEFAULT 0,
+  card_sales DECIMAL(12,2) DEFAULT 0,
+  
+  tax_collected DECIMAL(12,2) DEFAULT 0,
+  discounts_given DECIMAL(12,2) DEFAULT 0,
+  refunds_processed DECIMAL(12,2) DEFAULT 0,
+  
+  peak_hour INTEGER,
+  peak_hour_sales DECIMAL(10,2),
+  
+  created_at TIMESTAMPTZ DEFAULT now(),
+  
+  UNIQUE(location_id, date)
+);
+
+-- ============================================================
+-- 8. HOURLY SALES (For Heatmap)
+-- ============================================================
+CREATE TABLE hourly_sales (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  date DATE NOT NULL,
+  hour INTEGER NOT NULL CHECK (hour BETWEEN 0 AND 23),
+  
+  sales_amount DECIMAL(10,2) DEFAULT 0,
+  orders_count INTEGER DEFAULT 0,
+  avg_order_value DECIMAL(10,2) DEFAULT 0,
+  
+  created_at TIMESTAMPTZ DEFAULT now(),
+  
+  UNIQUE(location_id, date, hour)
+);
+
+-- ============================================================
+-- 9. TOP SELLING ITEMS (Daily Rollup)
+-- ============================================================
+CREATE TABLE top_selling_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  date DATE NOT NULL,
+  
+  menu_item_id UUID NOT NULL REFERENCES menu_items(id),
+  category_id UUID REFERENCES categories(id),
+  
+  quantity_sold INTEGER DEFAULT 0,
+  revenue DECIMAL(12,2) DEFAULT 0,
+  rank INTEGER,
+  
+  created_at TIMESTAMPTZ DEFAULT now(),
+  
+  UNIQUE(location_id, date, menu_item_id)
+);
+
+-- ============================================================
+-- 10. STAFF PERFORMANCE METRICS (Daily)
+-- ============================================================
+CREATE TABLE staff_performance_metrics (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  staff_id UUID NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  date DATE NOT NULL,
+  
+  orders_served INTEGER DEFAULT 0,
+  total_sales DECIMAL(12,2) DEFAULT 0,
+  avg_order_value DECIMAL(10,2) DEFAULT 0,
+  
+  on_time_rate DECIMAL(5,2),
+  avg_serve_time_secs INTEGER,
+  
+  tasks_completed INTEGER DEFAULT 0,
+  tasks_on_time INTEGER DEFAULT 0,
+  
+  attendance_status TEXT,
+  hours_worked DECIMAL(5,2),
+  
+  created_at TIMESTAMPTZ DEFAULT now(),
+  
+  UNIQUE(location_id, staff_id, date)
+);
+
+-- ============================================================
+-- 11. SYSTEM SETTINGS
+-- ============================================================
+CREATE TABLE system_settings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  
+  category TEXT NOT NULL CHECK (category IN ('general', 'mpesa', 'tax', 'notifications', 'kds', 'reports')),
+  key TEXT NOT NULL,
+  value JSONB NOT NULL,
+  description TEXT,
+  is_public BOOLEAN DEFAULT false,
+  
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now(),
+  
+  UNIQUE(location_id, category, key)
+);
+
+-- ============================================================
+-- 12. M-PESA CONFIGURATION (Secure)
+-- ============================================================
+CREATE TABLE mpesa_config (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id) UNIQUE,
+  
+  environment TEXT DEFAULT 'sandbox' CHECK (environment IN ('sandbox', 'production')),
+  
+  consumer_key TEXT NOT NULL,
+  consumer_secret TEXT NOT NULL,
+  passkey TEXT NOT NULL,
+  shortcode TEXT NOT NULL,
+  till_number TEXT,
+  
+  callback_url TEXT,
+  validation_url TEXT,
+  confirmation_url TEXT,
+  
+  is_active BOOLEAN DEFAULT true,
+  last_verified_at TIMESTAMPTZ,
+  
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- ============================================================
+-- 13. AUDIT LOGS (All Manager Actions)
+-- ============================================================
+CREATE TABLE audit_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  staff_id UUID REFERENCES staff(id) ON DELETE SET NULL,
+  
+  action TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id UUID,
+  
+  old_values JSONB,
+  new_values JSONB,
+  
+  ip_address TEXT,
+  user_agent TEXT,
+  
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX idx_audit_logs_staff ON audit_logs(staff_id);
+CREATE INDEX idx_audit_logs_entity ON audit_logs(entity_type, entity_id);
+CREATE INDEX idx_audit_logs_created ON audit_logs(created_at DESC);
+
+-- ============================================================
+-- 14. INVENTORY (Optional - Basic)
+-- ============================================================
+CREATE TABLE inventory_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  
+  name TEXT NOT NULL,
+  category TEXT CHECK (category IN ('ingredient', 'packaging', 'cleaning', 'beverage', 'other')),
+  unit TEXT NOT NULL,
+  
+  current_quantity DECIMAL(10,3) DEFAULT 0,
+  min_threshold DECIMAL(10,3),
+  max_threshold DECIMAL(10,3),
+  
+  cost_per_unit DECIMAL(10,2),
+  
+  supplier TEXT,
+  supplier_code TEXT,
+  
+  is_active BOOLEAN DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE inventory_transactions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  inventory_item_id UUID NOT NULL REFERENCES inventory_items(id),
+  staff_id UUID REFERENCES staff(id),
+  
+  transaction_type TEXT CHECK (transaction_type IN ('purchase', 'consumption', 'adjustment', 'waste', 'return')),
+  quantity_change DECIMAL(10,3) NOT NULL,
+  
+  unit_price DECIMAL(10,2),
+  total_cost DECIMAL(10,2),
+  
+  notes TEXT,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- ============================================================
+-- ROW LEVEL SECURITY (RLS) POLICIES - MANAGER
+-- ============================================================
+
+ALTER TABLE staff_roles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE attendance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE task_templates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE shift_templates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE weekly_schedules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE daily_sales_metrics ENABLE ROW LEVEL SECURITY;
+ALTER TABLE hourly_sales ENABLE ROW LEVEL SECURITY;
+ALTER TABLE top_selling_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE staff_performance_metrics ENABLE ROW LEVEL SECURITY;
+ALTER TABLE system_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mpesa_config ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE inventory_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE inventory_transactions ENABLE ROW LEVEL SECURITY;
+
+-- ============================================================
+-- MANAGER POLICIES (JWT with role='manager')
+-- ============================================================
+
+-- Managers have full access to staff (CRUD)
+CREATE POLICY "Managers have full staff access"
+ON staff FOR ALL
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND (current_setting('request.jwt.claims', true)::json->>'role') = 'manager'
+);
+
+-- Managers can view all orders
+CREATE POLICY "Managers can view all orders"
+ON orders FOR SELECT
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND (current_setting('request.jwt.claims', true)::json->>'role') = 'manager'
+);
+
+-- Managers can update/void orders
+CREATE POLICY "Managers can update any order"
+ON orders FOR UPDATE
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND (current_setting('request.jwt.claims', true)::json->>'role') = 'manager'
+);
+
+-- Managers can manage menu items
+CREATE POLICY "Managers can manage menu items"
+ON menu_items FOR ALL
+USING (
+  EXISTS (
+    SELECT 1 FROM categories c
+    WHERE c.id = category_id
+    AND c.location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  )
+  AND (current_setting('request.jwt.claims', true)::json->>'role') = 'manager'
+);
+
+-- Managers can manage categories
+CREATE POLICY "Managers can manage categories"
+ON categories FOR ALL
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND (current_setting('request.jwt.claims', true)::json->>'role') = 'manager'
+);
+
+-- Managers can view all metrics
+CREATE POLICY "Managers can view all metrics"
+ON daily_sales_metrics FOR SELECT
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND (current_setting('request.jwt.claims', true)::json->>'role') IN ('manager', 'supervisor')
+);
+
+-- Managers can manage schedules
+CREATE POLICY "Managers can manage schedules"
+ON weekly_schedules FOR ALL
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND (current_setting('request.jwt.claims', true)::json->>'role') = 'manager'
+);
+
+-- Managers can manage attendance
+CREATE POLICY "Managers can manage attendance"
+ON attendance FOR ALL
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND (current_setting('request.jwt.claims', true)::json->>'role') = 'manager'
+);
+
+-- Managers can manage tasks
+CREATE POLICY "Managers can manage tasks"
+ON task_assignments FOR ALL
+USING (
+  EXISTS (
+    SELECT 1 FROM staff s
+    WHERE s.id = staff_id
+    AND s.location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  )
+  AND (current_setting('request.jwt.claims', true)::json->>'role') = 'manager'
+);
+
+-- Managers can manage system settings
+CREATE POLICY "Managers can manage settings"
+ON system_settings FOR ALL
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND (current_setting('request.jwt.claims', true)::json->>'role') = 'manager'
+);
+
+-- Only managers can view M-Pesa config
+CREATE POLICY "Managers can manage M-Pesa config"
+ON mpesa_config FOR ALL
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND (current_setting('request.jwt.claims', true)::json->>'role') = 'manager'
+);
+
+-- ============================================================
+-- HELPER FUNCTIONS
+-- ============================================================
+
+-- Get dashboard overview metrics
+CREATE OR REPLACE FUNCTION get_dashboard_metrics(
+  p_location_id UUID,
+  p_date DATE DEFAULT CURRENT_DATE
+)
+RETURNS JSONB AS $$
+DECLARE
+  v_today_sales DECIMAL(12,2);
+  v_yesterday_sales DECIMAL(12,2);
+  v_orders_today INTEGER;
+  v_orders_yesterday INTEGER;
+  v_avg_order_today DECIMAL(10,2);
+  v_avg_order_yesterday DECIMAL(10,2);
+  v_top_item_today JSONB;
+  v_sales_delta DECIMAL(5,1);
+  v_orders_delta DECIMAL(5,1);
+BEGIN
+  -- Today's metrics
+  SELECT COALESCE(SUM(total), 0), COUNT(*), COALESCE(AVG(total), 0)
+  INTO v_today_sales, v_orders_today, v_avg_order_today
+  FROM orders
+  WHERE location_id = p_location_id
+    AND DATE(created_at) = p_date
+    AND payment_status = 'paid';
+  
+  -- Yesterday's metrics
+  SELECT COALESCE(SUM(total), 0), COUNT(*), COALESCE(AVG(total), 0)
+  INTO v_yesterday_sales, v_orders_yesterday, v_avg_order_yesterday
+  FROM orders
+  WHERE location_id = p_location_id
+    AND DATE(created_at) = p_date - INTERVAL '1 day'
+    AND payment_status = 'paid';
+  
+  -- Calculate deltas
+  IF v_yesterday_sales > 0 THEN
+    v_sales_delta := ROUND(((v_today_sales - v_yesterday_sales) / v_yesterday_sales * 100)::NUMERIC, 1);
+  ELSE
+    v_sales_delta := 0;
+  END IF;
+  
+  IF v_orders_yesterday > 0 THEN
+    v_orders_delta := ROUND(((v_orders_today - v_orders_yesterday) / v_orders_yesterday * 100)::NUMERIC, 1);
+  ELSE
+    v_orders_delta := 0;
+  END IF;
+  
+  -- Top selling item today
+  SELECT jsonb_build_object(
+    'name', mi.name,
+    'emoji', mi.emoji,
+    'quantity', SUM(oi.quantity)
+  )
+  INTO v_top_item_today
+  FROM order_items oi
+  JOIN menu_items mi ON mi.id = oi.menu_item_id
+  JOIN orders o ON o.id = oi.order_id
+  WHERE o.location_id = p_location_id
+    AND DATE(o.created_at) = p_date
+  GROUP BY mi.id, mi.name, mi.emoji
+  ORDER BY SUM(oi.quantity) DESC
+  LIMIT 1;
+  
+  RETURN jsonb_build_object(
+    'today', jsonb_build_object(
+      'sales', v_today_sales,
+      'orders', v_orders_today,
+      'avg_order', ROUND(v_avg_order_today::NUMERIC, 0)
+    ),
+    'yesterday', jsonb_build_object(
+      'sales', v_yesterday_sales,
+      'orders', v_orders_yesterday,
+      'avg_order', ROUND(v_avg_order_yesterday::NUMERIC, 0)
+    ),
+    'deltas', jsonb_build_object(
+      'sales', v_sales_delta,
+      'orders', v_orders_delta
+    ),
+    'top_item', v_top_item_today
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+-- Generate weekly schedule
+CREATE OR REPLACE FUNCTION generate_weekly_schedule(
+  p_location_id UUID,
+  p_week_start DATE,
+  p_created_by UUID
+)
+RETURNS JSONB AS $$
+DECLARE
+  v_staff RECORD;
+  v_count INTEGER := 0;
+BEGIN
+  -- Loop through active staff
+  FOR v_staff IN
+    SELECT id, default_shift_start, default_shift_end, working_days
+    FROM staff
+    WHERE location_id = p_location_id
+      AND is_active = true
+      AND role IN ('waiter', 'kitchen', 'cleaning')
+  LOOP
+    -- Create or update weekly schedule
+    INSERT INTO weekly_schedules (
+      location_id, week_start_date, week_end_date,
+      staff_id, created_by
+    ) VALUES (
+      p_location_id, p_week_start, p_week_start + INTERVAL '6 days',
+      v_staff.id, p_created_by
+    ) ON CONFLICT (location_id, week_start_date, staff_id) DO NOTHING;
+    
+    v_count := v_count + 1;
+  END LOOP;
+  
+  RETURN jsonb_build_object(
+    'success', true,
+    'staff_processed', v_count,
+    'week_start', p_week_start,
+    'week_end', p_week_start + INTERVAL '6 days'
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+-- Aggregate daily sales metrics (call via cron)
+CREATE OR REPLACE FUNCTION aggregate_daily_metrics(p_date DATE DEFAULT CURRENT_DATE - INTERVAL '1 day')
+RETURNS VOID AS $$
+DECLARE
+  v_loc RECORD;
+BEGIN
+  FOR v_loc IN SELECT id FROM locations WHERE is_active = true LOOP
+    -- Insert/update daily sales metrics
+    INSERT INTO daily_sales_metrics (
+      location_id, date, total_sales, total_orders, avg_order_value,
+      cash_sales, mpesa_sales, card_sales, tax_collected
+    )
+    SELECT
+      o.location_id,
+      p_date,
+      COALESCE(SUM(o.total), 0),
+      COUNT(*),
+      COALESCE(AVG(o.total), 0),
+      COALESCE(SUM(CASE WHEN o.payment_method = 'cash' THEN o.total ELSE 0 END), 0),
+      COALESCE(SUM(CASE WHEN o.payment_method = 'mpesa' THEN o.total ELSE 0 END), 0),
+      COALESCE(SUM(CASE WHEN o.payment_method = 'card' THEN o.total ELSE 0 END), 0),
+      COALESCE(SUM(o.tax), 0)
+    FROM orders o
+    WHERE o.location_id = v_loc.id
+      AND DATE(o.created_at) = p_date
+      AND o.payment_status = 'paid'
+    GROUP BY o.location_id
+    ON CONFLICT (location_id, date) DO UPDATE SET
+      total_sales = EXCLUDED.total_sales,
+      total_orders = EXCLUDED.total_orders,
+      avg_order_value = EXCLUDED.avg_order_value,
+      cash_sales = EXCLUDED.cash_sales,
+      mpesa_sales = EXCLUDED.mpesa_sales,
+      card_sales = EXCLUDED.card_sales,
+      tax_collected = EXCLUDED.tax_collected;
+    
+    -- Aggregate top selling items
+    INSERT INTO top_selling_items (location_id, date, menu_item_id, category_id, quantity_sold, revenue, rank)
+    SELECT
+      o.location_id,
+      p_date,
+      oi.menu_item_id,
+      mi.category_id,
+      SUM(oi.quantity),
+      SUM(oi.quantity * oi.unit_price),
+      ROW_NUMBER() OVER (ORDER BY SUM(oi.quantity) DESC)
+    FROM order_items oi
+    JOIN orders o ON o.id = oi.order_id
+    JOIN menu_items mi ON mi.id = oi.menu_item_id
+    WHERE o.location_id = v_loc.id
+      AND DATE(o.created_at) = p_date
+      AND o.payment_status = 'paid'
+    GROUP BY o.location_id, oi.menu_item_id, mi.category_id
+    ON CONFLICT (location_id, date, menu_item_id) DO UPDATE SET
+      quantity_sold = EXCLUDED.quantity_sold,
+      revenue = EXCLUDED.revenue,
+      rank = EXCLUDED.rank;
+  END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Schedule daily aggregation (requires pg_cron)
+SELECT cron.schedule('aggregate-daily-metrics', '0 1 * * *', 'SELECT aggregate_daily_metrics();');
+```
+
+---
+
+### 🔌 API Endpoints (Manager-Specific)
+
+| Endpoint | Method | Purpose | Auth Required |
+|:---|:---|:---|:---|
+| `/api/manager/dashboard/metrics` | GET | Overview KPIs | Manager JWT |
+| `/api/manager/dashboard/activity` | GET | Recent activity feed | Manager JWT |
+| `/api/manager/staff` | GET/POST/PUT/DELETE | Staff CRUD | Manager JWT |
+| `/api/manager/staff/:id/roles` | PUT | Update staff roles | Manager JWT |
+| `/api/manager/staff/:id/attendance` | GET | View attendance history | Manager JWT |
+| `/api/manager/schedule` | GET/POST | Weekly schedule management | Manager JWT |
+| `/api/manager/schedule/generate` | POST | Auto-generate schedule | Manager JWT |
+| `/api/manager/tasks/templates` | GET/POST/PUT/DELETE | Task template CRUD | Manager JWT |
+| `/api/manager/tasks/assign` | POST | Assign tasks to staff | Manager JWT |
+| `/api/manager/reports/sales` | GET | Sales reports (daily/weekly/monthly) | Manager JWT |
+| `/api/manager/reports/staff` | GET | Staff performance reports | Manager JWT |
+| `/api/manager/reports/inventory` | GET | Inventory reports | Manager JWT |
+| `/api/manager/reports/export` | GET | Export CSV/PDF | Manager JWT |
+| `/api/manager/settings` | GET/PUT | System settings | Manager JWT |
+| `/api/manager/settings/mpesa` | GET/PUT | M-Pesa configuration | Manager JWT |
+| `/api/manager/audit-logs` | GET | View audit trail | Manager JWT |
+
+---
+
+### 🏗️ Manager Backend Services
+
+#### 1. Dashboard Metrics Service
+
+```typescript
+// GET /api/manager/dashboard/metrics
+export async function GET(req: Request) {
+  const manager = getManagerFromJWT(req);
+  
+  const { data: metrics, error } = await supabase
+    .rpc('get_dashboard_metrics', {
+      p_location_id: manager.location_id
+    });
+  
+  // Get live orders count
+  const { count: liveOrders } = await supabase
+    .from('orders')
+    .select('*', { count: 'exact', head: true })
+    .eq('location_id', manager.location_id)
+    .in('status', ['confirmed', 'preparing', 'ready']);
+  
+  // Get kitchen pace
+  const { data: kitchenPace } = await supabase
+    .rpc('get_kitchen_pace_metrics', {
+      p_location_id: manager.location_id
+    });
+  
+  // Get active staff count
+  const { count: activeStaff } = await supabase
+    .from('staff')
+    .select('*', { count: 'exact', head: true })
+    .eq('location_id', manager.location_id)
+    .eq('is_active', true);
+  
+  return Response.json({
+    sales: metrics,
+    live_orders: liveOrders,
+    kitchen_pace: kitchenPace,
+    active_staff: activeStaff,
+    pending_tasks: 8 // From task_assignments
+  });
+}
+```
+
+---
+
+#### 2. Staff Management Service
+
+```typescript
+// GET /api/manager/staff
+export async function GET(req: Request) {
+  const manager = getManagerFromJWT(req);
+  const { searchParams } = new URL(req.url);
+  const role = searchParams.get('role');
+  const status = searchParams.get('status');
+  
+  let query = supabase
+    .from('staff')
+    .select(`
+      *,
+      staff_roles(*),
+      staff_shifts(
+        id, shift_date, scheduled_start, scheduled_end, actual_start, actual_end, status
+      )
+    `)
+    .eq('location_id', manager.location_id);
+  
+  if (role) query = query.eq('role', role);
+  if (status === 'active') query = query.eq('is_active', true);
+  if (status === 'inactive') query = query.eq('is_active', false);
+  
+  const { data, error } = await query.order('full_name');
+  
+  return Response.json(data);
+}
+
+// POST /api/manager/staff
+export async function POST(req: Request) {
+  const manager = getManagerFromJWT(req);
+  const body = await req.json();
+  
+  // Hash PIN if provided
+  if (body.pin) {
+    body.pin_hash = await bcrypt.hash(body.pin, 12);
+    delete body.pin;
+  }
+  
+  const { data, error } = await supabase
+    .from('staff')
+    .insert({
+      ...body,
+      location_id: manager.location

@@ -1,0 +1,15 @@
+wing: resturant_manegment_system
+rooms:
+- name: spec_0
+  description: Files from SPEC 0/
+  keywords:
+  - spec_0
+  - spec 0
+- name: hive
+  description: Files from HIVE/
+  keywords:
+  - hive
+  - hive
+- name: general
+  description: Files that don't fit other rooms
+  keywords: []

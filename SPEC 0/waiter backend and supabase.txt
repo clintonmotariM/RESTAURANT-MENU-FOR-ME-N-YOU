@@ -1,0 +1,855 @@
+## Waiter App: Supabase Schema & Backend Architecture
+
+Based on the Waiter App we built (PIN login, order dashboard, hold-to-serve, shift summary), here's the complete Supabase schema and backend services required.
+
+---
+
+### 📊 Entity Relationship Diagram (Waiter Context)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                           WAITER BACKEND SCHEMA                                   │
+├─────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                  │
+│  ┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐            │
+│  │   locations     │     │     staff       │     │  staff_shifts  │            │
+│  ├─────────────────┤     ├─────────────────┤     ├─────────────────┤            │
+│  │ id              │────<│ location_id     │     │ id              │            │
+│  │ name            │     │ id              │────<│ staff_id        │            │
+│  │ address         │     │ full_name       │     │ shift_date      │            │
+│  │ is_active       │     │ pin_hash        │     │ start_time      │            │
+│  └─────────────────┘     │ role            │     │ end_time        │            │
+│                          │ secondary_roles │     │ actual_start    │            │
+│                          │ is_active       │     │ actual_end      │            │
+│                          │ failed_attempts │     │ status          │            │
+│                          │ locked_until    │     └─────────────────┘            │
+│                          │ device_hash     │                                     │
+│                          └─────────────────┘                                     │
+│                                   │                                              │
+│                                   │                                              │
+│  ┌─────────────────┐     ┌───────▼─────────┐     ┌─────────────────┐            │
+│  │  staff_sessions │     │     orders      │     │ notifications   │            │
+│  ├─────────────────┤     ├─────────────────┤     ├─────────────────┤            │
+│  │ id              │     │ id              │     │ id              │            │
+│  │ staff_id        │────>│ served_by       │     │ staff_id        │            │
+│  │ shift_id        │     │ ready_at        │     │ order_id        │            │
+│  │ login_at        │     │ served_at       │     │ type            │            │
+│  │ logout_at       │     │ status          │     │ title           │            │
+│  │ device_finger   │     │ table_id        │     │ body            │            │
+│  └─────────────────┘     └─────────────────┘     │ is_read         │            │
+│                                                   │ created_at      │            │
+│                                                   └─────────────────┘            │
+│                                                                                  │
+│  ┌─────────────────────────────────────────────────────────────────────────────┐ │
+│  │                          TASKS (Secondary Responsibilities)                   │ │
+│  ├─────────────────────────────────────────────────────────────────────────────┤ │
+│  │ tasks                                                                        │ │
+│  │ • id, name, area (Dining/Toilet/Kitchen), frequency (Daily/Weekly)           │ │
+│  │                                                                              │ │
+│  │ task_assignments                                                             │ │
+│  │ • id, task_id, staff_id, assigned_date, status, completed_at, verified_by    │ │
+│  └─────────────────────────────────────────────────────────────────────────────┘ │
+│                                                                                  │
+└─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### 📋 Complete SQL Schema (Waiter-Specific)
+
+```sql
+-- ============================================================
+-- WAITER-SPECIFIC SUPABASE SCHEMA
+-- ============================================================
+
+-- ============================================================
+-- 1. STAFF TABLE (Authentication & Profile)
+-- ============================================================
+CREATE TABLE staff (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
+  
+  -- Profile
+  full_name TEXT NOT NULL,
+  phone_number TEXT UNIQUE,
+  email TEXT,
+  avatar_initial TEXT,
+  avatar_color TEXT,
+  
+  -- Authentication
+  pin_hash TEXT NOT NULL,
+  pin_salt TEXT,
+  
+  -- Role & Permissions
+  role TEXT NOT NULL CHECK (role IN ('waiter', 'kitchen', 'cleaning', 'manager')),
+  secondary_roles TEXT[] DEFAULT '{}',
+  
+  -- Status & Security
+  is_active BOOLEAN DEFAULT true,
+  failed_attempts INTEGER DEFAULT 0,
+  locked_until TIMESTAMPTZ,
+  device_hash TEXT,
+  
+  -- Default Schedule
+  default_shift_start TIME DEFAULT '10:00:00',
+  default_shift_end TIME DEFAULT '18:00:00',
+  working_days TEXT[] DEFAULT ARRAY['Mon','Tue','Wed','Thu','Fri'],
+  hourly_rate DECIMAL(10,2) DEFAULT 0,
+  
+  -- Metadata
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now(),
+  last_active_at TIMESTAMPTZ
+);
+
+-- Indexes
+CREATE INDEX idx_staff_location_id ON staff(location_id);
+CREATE INDEX idx_staff_role ON staff(role);
+CREATE INDEX idx_staff_is_active ON staff(is_active);
+CREATE INDEX idx_staff_pin_lookup ON staff(id, pin_hash);
+
+-- ============================================================
+-- 2. STAFF SHIFTS
+-- ============================================================
+CREATE TABLE staff_shifts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  staff_id UUID NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  location_id UUID NOT NULL REFERENCES locations(id),
+  
+  shift_date DATE NOT NULL,
+  scheduled_start TIMESTAMPTZ NOT NULL,
+  scheduled_end TIMESTAMPTZ NOT NULL,
+  actual_start TIMESTAMPTZ,
+  actual_end TIMESTAMPTZ,
+  
+  status TEXT DEFAULT 'scheduled' CHECK (status IN (
+    'scheduled', 'active', 'completed', 'absent', 'late', 'early_departure'
+  )),
+  
+  total_hours DECIMAL(5,2),
+  total_pay DECIMAL(10,2),
+  
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now(),
+  
+  UNIQUE(staff_id, shift_date)
+);
+
+CREATE INDEX idx_shifts_staff_id ON staff_shifts(staff_id);
+CREATE INDEX idx_shifts_date ON staff_shifts(shift_date);
+CREATE INDEX idx_shifts_status ON staff_shifts(status);
+
+-- ============================================================
+-- 3. STAFF SESSIONS (Login Tracking)
+-- ============================================================
+CREATE TABLE staff_sessions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  staff_id UUID NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  shift_id UUID REFERENCES staff_shifts(id),
+  
+  login_at TIMESTAMPTZ DEFAULT now(),
+  logout_at TIMESTAMPTZ,
+  device_fingerprint TEXT,
+  device_info JSONB,
+  ip_address TEXT,
+  
+  jwt_token TEXT,
+  is_active BOOLEAN DEFAULT true,
+  
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX idx_sessions_staff_id ON staff_sessions(staff_id);
+CREATE INDEX idx_sessions_is_active ON staff_sessions(is_active);
+
+-- ============================================================
+-- 4. PIN ATTEMPT LOGS (Security Audit)
+-- ============================================================
+CREATE TABLE pin_attempt_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  staff_id UUID REFERENCES staff(id) ON DELETE SET NULL,
+  
+  attempted_pin_hash TEXT,
+  success BOOLEAN DEFAULT false,
+  ip_address TEXT,
+  device_fingerprint TEXT,
+  
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- ============================================================
+-- 5. NOTIFICATIONS (Waiter Alerts)
+-- ============================================================
+CREATE TABLE notifications (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  staff_id UUID NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  order_id UUID REFERENCES orders(id) ON DELETE CASCADE,
+  
+  type TEXT CHECK (type IN ('order_ready', 'order_stale', 'task_assigned', 'shift_reminder', 'system')),
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  data JSONB,
+  
+  is_read BOOLEAN DEFAULT false,
+  read_at TIMESTAMPTZ,
+  
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX idx_notifications_staff_id ON notifications(staff_id);
+CREATE INDEX idx_notifications_is_read ON notifications(is_read);
+CREATE INDEX idx_notifications_created_at ON notifications(created_at DESC);
+
+-- ============================================================
+-- 6. TASKS (Secondary Responsibilities)
+-- ============================================================
+CREATE TABLE tasks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  
+  name TEXT NOT NULL,
+  description TEXT,
+  area TEXT CHECK (area IN ('dining', 'toilet_mens', 'toilet_ladies', 'kitchen', 'storage', 'exterior', 'other')),
+  frequency TEXT CHECK (frequency IN ('daily', 'twice_daily', 'weekly', 'biweekly', 'monthly', 'as_needed')),
+  
+  estimated_mins INTEGER,
+  priority INTEGER DEFAULT 1,
+  
+  is_active BOOLEAN DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- ============================================================
+-- 7. TASK ASSIGNMENTS
+-- ============================================================
+CREATE TABLE task_assignments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  task_id UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  staff_id UUID NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  shift_id UUID REFERENCES staff_shifts(id),
+  
+  assigned_date DATE NOT NULL,
+  due_time TIMESTAMPTZ,
+  
+  status TEXT DEFAULT 'pending' CHECK (status IN (
+    'pending', 'in_progress', 'completed', 'skipped', 'overdue'
+  )),
+  
+  started_at TIMESTAMPTZ,
+  completed_at TIMESTAMPTZ,
+  verified_by UUID REFERENCES staff(id),
+  verified_at TIMESTAMPTZ,
+  
+  notes TEXT,
+  
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX idx_task_assignments_staff_id ON task_assignments(staff_id);
+CREATE INDEX idx_task_assignments_date ON task_assignments(assigned_date);
+CREATE INDEX idx_task_assignments_status ON task_assignments(status);
+
+-- ============================================================
+-- 8. ORDER SERVED TRACKING (Waiter Performance)
+-- ============================================================
+ALTER TABLE orders ADD COLUMN served_by UUID REFERENCES staff(id);
+ALTER TABLE orders ADD COLUMN served_at TIMESTAMPTZ;
+
+CREATE INDEX idx_orders_served_by ON orders(served_by);
+CREATE INDEX idx_orders_served_at ON orders(served_at);
+
+-- ============================================================
+-- ROW LEVEL SECURITY (RLS) POLICIES - WAITER
+-- ============================================================
+
+-- Enable RLS
+ALTER TABLE staff ENABLE ROW LEVEL SECURITY;
+ALTER TABLE staff_shifts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE staff_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE task_assignments ENABLE ROW LEVEL SECURITY;
+
+-- ============================================================
+-- WAITER POLICIES (JWT with role='waiter')
+-- ============================================================
+
+-- Waiters can view their own profile
+CREATE POLICY "Waiters can view own profile"
+ON staff FOR SELECT
+USING (id = (current_setting('request.jwt.claims', true)::json->>'sub')::UUID);
+
+-- Waiters can update their own PIN
+CREATE POLICY "Waiters can update own PIN"
+ON staff FOR UPDATE
+USING (id = (current_setting('request.jwt.claims', true)::json->>'sub')::UUID)
+WITH CHECK (id = (current_setting('request.jwt.claims', true)::json->>'sub')::UUID);
+
+-- Waiters can view all orders at their location (for dashboard)
+CREATE POLICY "Waiters can view location orders"
+ON orders FOR SELECT
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND status IN ('confirmed', 'preparing', 'ready', 'served')
+);
+
+-- Waiters can update orders to 'served'
+CREATE POLICY "Waiters can mark orders served"
+ON orders FOR UPDATE
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND status IN ('ready', 'served')
+)
+WITH CHECK (
+  status = 'served'
+  AND served_by = (current_setting('request.jwt.claims', true)::json->>'sub')::UUID
+);
+
+-- Waiters can view their own shifts
+CREATE POLICY "Waiters can view own shifts"
+ON staff_shifts FOR SELECT
+USING (staff_id = (current_setting('request.jwt.claims', true)::json->>'sub')::UUID);
+
+-- Waiters can clock in/out (update shift)
+CREATE POLICY "Waiters can update own shift"
+ON staff_shifts FOR UPDATE
+USING (
+  staff_id = (current_setting('request.jwt.claims', true)::json->>'sub')::UUID
+  AND shift_date = CURRENT_DATE
+);
+
+-- Waiters can view their own notifications
+CREATE POLICY "Waiters can view own notifications"
+ON notifications FOR SELECT
+USING (staff_id = (current_setting('request.jwt.claims', true)::json->>'sub')::UUID);
+
+-- Waiters can mark notifications as read
+CREATE POLICY "Waiters can update own notifications"
+ON notifications FOR UPDATE
+USING (staff_id = (current_setting('request.jwt.claims', true)::json->>'sub')::UUID);
+
+-- Waiters can view assigned tasks
+CREATE POLICY "Waiters can view assigned tasks"
+ON task_assignments FOR SELECT
+USING (staff_id = (current_setting('request.jwt.claims', true)::json->>'sub')::UUID);
+
+-- Waiters can update task status
+CREATE POLICY "Waiters can update task status"
+ON task_assignments FOR UPDATE
+USING (staff_id = (current_setting('request.jwt.claims', true)::json->>'sub')::UUID)
+WITH CHECK (status IN ('in_progress', 'completed'));
+
+-- ============================================================
+-- HELPER FUNCTIONS
+-- ============================================================
+
+-- Function to validate PIN and return staff record
+CREATE OR REPLACE FUNCTION validate_staff_pin(
+  p_staff_id UUID,
+  p_pin TEXT,
+  p_device_fingerprint TEXT DEFAULT NULL
+)
+RETURNS JSONB AS $$
+DECLARE
+  v_staff staff%ROWTYPE;
+  v_result JSONB;
+BEGIN
+  SELECT * INTO v_staff FROM staff WHERE id = p_staff_id;
+  
+  -- Check if account is locked
+  IF v_staff.locked_until IS NOT NULL AND v_staff.locked_until > now() THEN
+    RETURN jsonb_build_object(
+      'success', false,
+      'error', 'Account locked',
+      'locked_until', v_staff.locked_until
+    );
+  END IF;
+  
+  -- Verify PIN (using bcrypt via application layer; this is placeholder)
+  -- In production, PIN validation happens in Edge Function
+  
+  -- Log attempt
+  INSERT INTO pin_attempt_logs (staff_id, attempted_pin_hash, success, device_fingerprint)
+  VALUES (p_staff_id, crypt(p_pin, v_staff.pin_hash), true, p_device_fingerprint);
+  
+  -- Reset failed attempts
+  UPDATE staff SET failed_attempts = 0, locked_until = NULL, last_active_at = now()
+  WHERE id = p_staff_id;
+  
+  RETURN jsonb_build_object(
+    'success', true,
+    'staff_id', v_staff.id,
+    'full_name', v_staff.full_name,
+    'role', v_staff.role,
+    'location_id', v_staff.location_id
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Function to get waiter performance stats
+CREATE OR REPLACE FUNCTION get_waiter_shift_stats(p_staff_id UUID, p_date DATE)
+RETURNS JSONB AS $$
+DECLARE
+  v_orders_served INTEGER;
+  v_total_sales DECIMAL(10,2);
+  v_avg_order DECIMAL(10,2);
+  v_top_item TEXT;
+BEGIN
+  SELECT COUNT(*), COALESCE(SUM(total), 0), COALESCE(AVG(total), 0)
+  INTO v_orders_served, v_total_sales, v_avg_order
+  FROM orders
+  WHERE served_by = p_staff_id
+    AND DATE(served_at) = p_date;
+  
+  SELECT mi.name INTO v_top_item
+  FROM order_items oi
+  JOIN menu_items mi ON mi.id = oi.menu_item_id
+  JOIN orders o ON o.id = oi.order_id
+  WHERE o.served_by = p_staff_id
+    AND DATE(o.served_at) = p_date
+  GROUP BY mi.id, mi.name
+  ORDER BY COUNT(*) DESC
+  LIMIT 1;
+  
+  RETURN jsonb_build_object(
+    'orders_served', v_orders_served,
+    'total_sales', v_total_sales,
+    'avg_order', v_avg_order,
+    'top_item', v_top_item
+  );
+END;
+$$ LANGUAGE plpgsql;
+```
+
+---
+
+### 🔌 API Endpoints (Waiter-Specific)
+
+| Endpoint | Method | Purpose | Auth Required |
+|:---|:---|:---|:---|
+| `/api/waiter/login` | POST | Validate PIN, issue JWT, start shift | None |
+| `/api/waiter/logout` | POST | End shift, logout | Waiter JWT |
+| `/api/waiter/orders` | GET | Fetch active orders for location | Waiter JWT |
+| `/api/waiter/orders/:id/serve` | POST | Mark order as served (hold-to-confirm) | Waiter JWT |
+| `/api/waiter/orders/:id/issue` | POST | Report issue with order | Waiter JWT |
+| `/api/waiter/notifications` | GET | Fetch waiter's notifications | Waiter JWT |
+| `/api/waiter/notifications/:id/read` | PATCH | Mark notification as read | Waiter JWT |
+| `/api/waiter/shift/current` | GET | Get current shift info | Waiter JWT |
+| `/api/waiter/shift/clock-in` | POST | Record actual start time | Waiter JWT |
+| `/api/waiter/shift/clock-out` | POST | Record actual end time | Waiter JWT |
+| `/api/waiter/shift/summary` | GET | Get shift stats (orders, sales) | Waiter JWT |
+| `/api/waiter/tasks` | GET | Fetch assigned tasks | Waiter JWT |
+| `/api/waiter/tasks/:id/complete` | POST | Mark task complete | Waiter JWT |
+
+---
+
+### 🏗️ Waiter Backend Services
+
+#### 1. Authentication Service (PIN Login)
+
+**Flow:**
+```
+Waiter enters PIN → POST /api/waiter/login → Validate against bcrypt hash → Issue JWT → Create session
+```
+
+**Edge Function Implementation:**
+```typescript
+// /api/waiter/login.ts
+import bcrypt from 'bcryptjs';
+import * as jose from 'jose';
+
+export async function POST(req: Request) {
+  const { staffId, pin, deviceFingerprint } = await req.json();
+  
+  // 1. Fetch staff record
+  const { data: staff, error } = await supabase
+    .from('staff')
+    .select('*')
+    .eq('id', staffId)
+    .eq('is_active', true)
+    .single();
+  
+  if (error || !staff) {
+    return Response.json({ error: 'Invalid staff ID' }, { status: 401 });
+  }
+  
+  // 2. Check lockout
+  if (staff.locked_until && new Date(staff.locked_until) > new Date()) {
+    return Response.json({ 
+      error: 'Account locked', 
+      locked_until: staff.locked_until 
+    }, { status: 403 });
+  }
+  
+  // 3. Verify PIN
+  const isValid = await bcrypt.compare(pin, staff.pin_hash);
+  
+  if (!isValid) {
+    // Increment failed attempts
+    const failedAttempts = staff.failed_attempts + 1;
+    const updates: any = { failed_attempts: failedAttempts };
+    
+    if (failedAttempts >= 5) {
+      updates.locked_until = new Date(Date.now() + 15 * 60 * 1000);
+    }
+    
+    await supabase.from('staff').update(updates).eq('id', staffId);
+    
+    return Response.json({ 
+      error: 'Invalid PIN', 
+      attempts_remaining: 5 - failedAttempts 
+    }, { status: 401 });
+  }
+  
+  // 4. Check device binding (optional)
+  if (staff.device_hash && staff.device_hash !== deviceFingerprint) {
+    return Response.json({ 
+      error: 'Device mismatch. Please use your registered device.' 
+    }, { status: 403 });
+  }
+  
+  // 5. Reset failed attempts
+  await supabase.from('staff').update({
+    failed_attempts: 0,
+    locked_until: null,
+    last_active_at: new Date()
+  }).eq('id', staffId);
+  
+  // 6. Get or create today's shift
+  const today = new Date().toISOString().split('T')[0];
+  const { data: shift } = await supabase
+    .from('staff_shifts')
+    .select('*')
+    .eq('staff_id', staffId)
+    .eq('shift_date', today)
+    .single();
+  
+  let shiftId = shift?.id;
+  
+  if (!shift) {
+    const { data: newShift } = await supabase
+      .from('staff_shifts')
+      .insert({
+        staff_id: staffId,
+        location_id: staff.location_id,
+        shift_date: today,
+        scheduled_start: `${today}T${staff.default_shift_start}`,
+        scheduled_end: `${today}T${staff.default_shift_end}`,
+        actual_start: new Date(),
+        status: 'active'
+      })
+      .select('id')
+      .single();
+    shiftId = newShift.id;
+  } else {
+    await supabase
+      .from('staff_shifts')
+      .update({ actual_start: new Date(), status: 'active' })
+      .eq('id', shift.id);
+  }
+  
+  // 7. Generate JWT
+  const secret = new TextEncoder().encode(process.env.SUPABASE_JWT_SECRET);
+  const jwt = await new jose.SignJWT({
+    sub: staff.id,
+    role: staff.role,
+    secondary_roles: staff.secondary_roles,
+    location_id: staff.location_id,
+    name: staff.full_name,
+    shift_id: shiftId,
+    device_hash: deviceFingerprint
+  })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setIssuedAt()
+    .setExpirationTime('8h')
+    .setAudience('authenticated')
+    .sign(secret);
+  
+  // 8. Create session record
+  await supabase.from('staff_sessions').insert({
+    staff_id: staffId,
+    shift_id: shiftId,
+    device_fingerprint: deviceFingerprint,
+    jwt_token: jwt
+  });
+  
+  return Response.json({
+    token: jwt,
+    staff: {
+      id: staff.id,
+      name: staff.full_name,
+      role: staff.role,
+      avatar_initial: staff.avatar_initial || staff.full_name[0],
+      avatar_color: staff.avatar_color || '#FFB800'
+    },
+    shift: {
+      id: shiftId,
+      start_time: new Date()
+    }
+  });
+}
+```
+
+---
+
+#### 2. Order Service (Waiter View)
+
+**Fetch Active Orders:**
+```typescript
+// GET /api/waiter/orders
+export async function GET(req: Request) {
+  const waiter = getWaiterFromJWT(req);
+  
+  const { data: orders } = await supabase
+    .from('orders')
+    .select(`
+      id,
+      order_number,
+      table_id,
+      tables!inner(table_number, table_name),
+      status,
+      payment_status,
+      total,
+      customer_note,
+      created_at,
+      ready_at,
+      order_items(
+        id,
+        quantity,
+        unit_price,
+        menu_items(id, name, emoji),
+        order_item_modifiers(modifier_id, applied_price, item_modifiers(name))
+      )
+    `)
+    .eq('location_id', waiter.location_id)
+    .in('status', ['confirmed', 'preparing', 'ready'])
+    .order('created_at', { ascending: true });
+  
+  // Add computed fields
+  const enrichedOrders = orders.map(order => ({
+    ...order,
+    table_display: `${order.tables.table_number} · ${order.tables.table_name}`,
+    ready_minutes: order.ready_at 
+      ? Math.floor((Date.now() - new Date(order.ready_at).getTime()) / 60000)
+      : null,
+    is_stale: order.ready_at && 
+      (Date.now() - new Date(order.ready_at).getTime()) > 10 * 60 * 1000,
+    items_preview: order.order_items.slice(0, 3).map(item => ({
+      emoji: item.menu_items.emoji,
+      name: item.menu_items.name,
+      quantity: item.quantity,
+      modifiers: item.order_item_modifiers.map(m => m.item_modifiers.name)
+    }))
+  }));
+  
+  return Response.json(enrichedOrders);
+}
+```
+
+**Mark Order as Served (Hold-to-Confirm):**
+```typescript
+// POST /api/waiter/orders/:id/serve
+export async function POST(req: Request, { params }: { params: { id: string } }) {
+  const waiter = getWaiterFromJWT(req);
+  
+  // 1. Verify order is in 'ready' state
+  const { data: order } = await supabase
+    .from('orders')
+    .select('status, location_id')
+    .eq('id', params.id)
+    .single();
+  
+  if (!order) {
+    return Response.json({ error: 'Order not found' }, { status: 404 });
+  }
+  
+  if (order.status !== 'ready') {
+    return Response.json({ error: 'Order is not ready for serving' }, { status: 400 });
+  }
+  
+  if (order.location_id !== waiter.location_id) {
+    return Response.json({ error: 'Unauthorized' }, { status: 403 });
+  }
+  
+  // 2. Update order
+  const { data: updated } = await supabase
+    .from('orders')
+    .update({
+      status: 'served',
+      served_by: waiter.sub,
+      served_at: new Date()
+    })
+    .eq('id', params.id)
+    .select('order_number')
+    .single();
+  
+  // 3. Clear any pending notifications for this order
+  await supabase
+    .from('notifications')
+    .update({ is_read: true, read_at: new Date() })
+    .eq('order_id', params.id)
+    .eq('staff_id', waiter.sub);
+  
+  // 4. Log activity
+  console.log(`✅ Order ${updated.order_number} served by ${waiter.name}`);
+  
+  return Response.json({ 
+    success: true, 
+    order_number: updated.order_number 
+  });
+}
+```
+
+---
+
+#### 3. Notification Service
+
+**Triggered by KDS (when order marked ready):**
+```typescript
+// Called from KDS backend when order is marked ready
+export async function notifyWaitersOrderReady(orderId: string, locationId: string) {
+  // 1. Get order details
+  const { data: order } = await supabase
+    .from('orders')
+    .select('order_number, table_id, tables(table_number, table_name)')
+    .eq('id', orderId)
+    .single();
+  
+  // 2. Get all active waiters at this location
+  const { data: waiters } = await supabase
+    .from('staff')
+    .select('id')
+    .eq('location_id', locationId)
+    .eq('role', 'waiter')
+    .eq('is_active', true);
+  
+  // 3. Create notifications for each waiter
+  const notifications = waiters.map(waiter => ({
+    staff_id: waiter.id,
+    order_id: orderId,
+    type: 'order_ready',
+    title: 'Order Ready for Pickup',
+    body: `Order #${order.order_number} for Table ${order.tables.table_number} is ready!`,
+    data: {
+      order_id: orderId,
+      table_number: order.tables.table_number,
+      table_name: order.tables.table_name
+    }
+  }));
+  
+  await supabase.from('notifications').insert(notifications);
+  
+  // 4. Send push notifications (if enabled)
+  await sendPushNotifications(waiters.map(w => w.id), {
+    title: '🍰 Order Ready!',
+    body: `Table ${order.tables.table_number} is waiting.`
+  });
+}
+```
+
+---
+
+#### 4. Shift Summary Service
+
+```typescript
+// GET /api/waiter/shift/summary
+export async function GET(req: Request) {
+  const waiter = getWaiterFromJWT(req);
+  
+  // 1. Get current shift
+  const { data: shift } = await supabase
+    .from('staff_shifts')
+    .select('*')
+    .eq('staff_id', waiter.sub)
+    .eq('shift_date', new Date().toISOString().split('T')[0])
+    .single();
+  
+  // 2. Get orders served during this shift
+  const { data: orders } = await supabase
+    .from('orders')
+    .select('id, total, served_at')
+    .eq('served_by', waiter.sub)
+    .gte('served_at', shift.actual_start)
+    .lte('served_at', shift.actual_end || new Date().toISOString());
+  
+  const ordersServed = orders?.length || 0;
+  const totalSales = orders?.reduce((sum, o) => sum + o.total, 0) || 0;
+  const avgOrder = ordersServed > 0 ? totalSales / ordersServed : 0;
+  
+  // 3. Get top item
+  const { data: topItem } = await supabase
+    .rpc('get_waiter_top_item', {
+      p_staff_id: waiter.sub,
+      p_start: shift.actual_start,
+      p_end: shift.actual_end || new Date().toISOString()
+    });
+  
+  // 4. Get on-time rate (orders served within 5 min of ready)
+  const { data: onTimeStats } = await supabase
+    .from('orders')
+    .select('ready_at, served_at')
+    .eq('served_by', waiter.sub)
+    .not('ready_at', 'is', null)
+    .gte('served_at', shift.actual_start);
+  
+  const onTimeCount = onTimeStats?.filter(o => {
+    const diff = new Date(o.served_at).getTime() - new Date(o.ready_at).getTime();
+    return diff <= 5 * 60 * 1000; // 5 minutes
+  }).length || 0;
+  
+  const onTimeRate = onTimeStats?.length > 0 
+    ? Math.round((onTimeCount / onTimeStats.length) * 100) 
+    : 100;
+  
+  // 5. Get recent served orders
+  const { data: recentOrders } = await supabase
+    .from('orders')
+    .select('id, order_number, table_id, total, served_at, tables(table_number)')
+    .eq('served_by', waiter.sub)
+    .order('served_at', { ascending: false })
+    .limit(10);
+  
+  return Response.json({
+    shift: {
+      start: shift.actual_start,
+      end: shift.actual_end,
+      duration_hours: shift.actual_end 
+        ? (new Date(shift.actual_end).getTime() - new Date(shift.actual_start).getTime()) / 3600000
+        : (Date.now() - new Date(shift.actual_start).getTime()) / 3600000
+    },
+    stats: {
+      orders_served: ordersServed,
+      total_sales: totalSales,
+      avg_order: avgOrder,
+      top_item: topItem,
+      on_time_rate: onTimeRate
+    },
+    recent_orders: recentOrders.map(o => ({
+      id: o.id,
+      order_number: o.order_number,
+      table: o.tables.table_number,
+      total: o.total,
+      served_at: o.served_at,
+      minutes_ago: Math.floor((Date.now() - new Date(o.served_at).getTime()) / 60000)
+    }))
+  });
+}
+```
+
+---
+
+### 📊 Waiter Backend Summary
+
+| Service | Technology | Purpose |
+|:---|:---|:---|
+| **PIN Authentication** | Vercel Edge + bcrypt | Validate PIN, issue 8h JWT |
+| **Shift Management** | Supabase | Clock-in/out, track hours |
+| **Order Dashboard** | Supabase + Realtime | Live order feed |
+| **Mark as Served** | Vercel Edge | Hold-to-confirm endpoint |
+| **Notifications** | Supabase + Push | Order ready alerts |
+| **Shift Summary** | Supabase | Performance stats |
+| **Task Management** | Supabase | Cleaning/maintenance tracking |
+
+---
+
+This is the complete Waiter backend specification. Would you like me to now describe the **Kitchen Display System (KDS) backend**?

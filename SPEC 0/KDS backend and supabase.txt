@@ -1,0 +1,768 @@
+## Kitchen Display System (KDS): Supabase Schema & Backend Architecture
+
+Based on the KDS we built (single-column feed, expandable cards, item-level tracking, accept/ready buttons, station filtering), here's the complete Supabase schema and backend services required.
+
+---
+
+### 📊 Entity Relationship Diagram (KDS Context)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                            KDS BACKEND SCHEMA                                     │
+├─────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                   │
+│  ┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐             │
+│  │     staff       │     │     orders      │     │  order_items   │             │
+│  ├─────────────────┤     ├─────────────────┤     ├─────────────────┤             │
+│  │ id              │────<│ accepted_by     │     │ id              │             │
+│  │ full_name       │     │ id              │────<│ order_id        │             │
+│  │ role            │     │ order_number    │     │ menu_item_id    │             │
+│  │ station         │     │ table_id        │     │ quantity        │             │
+│  └─────────────────┘     │ status          │     │ unit_price      │             │
+│                          │ accepted_at     │     │ station         │             │
+│                          │ ready_at        │     │ prep_time_mins  │             │
+│                          │ estimated_ready │     │ prepared_at     │             │
+│                          └─────────────────┘     │ prepared_by     │             │
+│                                   │              └─────────────────┘             │
+│                                   │                                               │
+│  ┌─────────────────┐     ┌───────▼─────────┐     ┌─────────────────┐             │
+│  │ kitchen_stations│     │ order_item_logs │     │ kitchen_metrics │             │
+│  ├─────────────────┤     ├─────────────────┤     ├─────────────────┤             │
+│  │ id              │     │ id              │     │ id              │             │
+│  │ name            │     │ order_item_id   │     │ date            │             │
+│  │ display_order   │     │ staff_id        │     │ station         │             │
+│  │ is_active       │     │ action          │     │ orders_completed│             │
+│  └─────────────────┘     │ timestamp       │     │ avg_prep_time   │             │
+│                          └─────────────────┘     │ on_time_rate    │             │
+│                                                  └─────────────────┘             │
+│                                                                                   │
+│  ┌─────────────────────────────────────────────────────────────────────────────┐ │
+│  │                        KDS CONFIGURATION                                      │ │
+│  ├─────────────────────────────────────────────────────────────────────────────┤ │
+│  │ kds_settings                                                                  │ │
+│  │ • location_id, sound_enabled, stale_alert_threshold (default 10min)           │ │
+│  │ • auto_accept_orders, queue_penalty_multiplier (default 0.8)                  │ │
+│  └─────────────────────────────────────────────────────────────────────────────┘ │
+│                                                                                   │
+└─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### 📋 Complete SQL Schema (KDS-Specific)
+
+```sql
+-- ============================================================
+-- KDS-SPECIFIC SUPABASE SCHEMA
+-- ============================================================
+
+-- ============================================================
+-- 1. EXTEND ORDERS TABLE (KDS fields)
+-- ============================================================
+ALTER TABLE orders ADD COLUMN accepted_by UUID REFERENCES staff(id);
+ALTER TABLE orders ADD COLUMN accepted_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN estimated_ready_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN priority INTEGER DEFAULT 0;
+ALTER TABLE orders ADD COLUMN bumped_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN bumped_by UUID REFERENCES staff(id);
+
+CREATE INDEX idx_orders_accepted_at ON orders(accepted_at);
+CREATE INDEX idx_orders_estimated_ready ON orders(estimated_ready_at);
+CREATE INDEX idx_orders_priority ON orders(priority DESC);
+
+-- ============================================================
+-- 2. EXTEND ORDER_ITEMS TABLE (KDS tracking)
+-- ============================================================
+ALTER TABLE order_items ADD COLUMN station TEXT CHECK (station IN ('Pastry', 'Ice Cream', 'Bakery', 'Drinks', 'All'));
+ALTER TABLE order_items ADD COLUMN prep_time_mins INTEGER DEFAULT 5;
+ALTER TABLE order_items ADD COLUMN prepared_at TIMESTAMPTZ;
+ALTER TABLE order_items ADD COLUMN prepared_by UUID REFERENCES staff(id);
+ALTER TABLE order_items ADD COLUMN prep_status TEXT DEFAULT 'pending' CHECK (prep_status IN ('pending', 'in_progress', 'completed', 'skipped'));
+
+CREATE INDEX idx_order_items_station ON order_items(station);
+CREATE INDEX idx_order_items_prep_status ON order_items(prep_status);
+CREATE INDEX idx_order_items_prepared_at ON order_items(prepared_at);
+
+-- ============================================================
+-- 3. KITCHEN STATIONS
+-- ============================================================
+CREATE TABLE kitchen_stations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  
+  name TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  icon TEXT,
+  color TEXT,
+  display_order INTEGER DEFAULT 0,
+  is_active BOOLEAN DEFAULT true,
+  
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- Default stations
+INSERT INTO kitchen_stations (location_id, name, display_name, icon, color, display_order) VALUES
+  ('11111111-1111-1111-1111-111111111111', 'all', 'All Stations', '🍽️', '#FFB800', 0),
+  ('11111111-1111-1111-1111-111111111111', 'pastry', 'Pastry', '🎂', '#FF9500', 1),
+  ('11111111-1111-1111-1111-111111111111', 'ice_cream', 'Ice Cream', '🍨', '#4ECDC4', 2),
+  ('11111111-1111-1111-1111-111111111111', 'bakery', 'Bakery', '🍞', '#C41E3A', 3),
+  ('11111111-1111-1111-1111-111111111111', 'drinks', 'Drinks', '☕', '#3D2817', 4);
+
+-- ============================================================
+-- 4. STAFF STATION ASSIGNMENTS
+-- ============================================================
+CREATE TABLE staff_station_assignments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  staff_id UUID NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  station_id UUID NOT NULL REFERENCES kitchen_stations(id) ON DELETE CASCADE,
+  
+  assigned_at TIMESTAMPTZ DEFAULT now(),
+  is_primary BOOLEAN DEFAULT false,
+  
+  UNIQUE(staff_id, station_id)
+);
+
+-- ============================================================
+-- 5. ORDER ITEM PREPARATION LOGS (Audit Trail)
+-- ============================================================
+CREATE TABLE order_item_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  order_item_id UUID NOT NULL REFERENCES order_items(id) ON DELETE CASCADE,
+  staff_id UUID REFERENCES staff(id),
+  
+  action TEXT CHECK (action IN ('started', 'completed', 'skipped', 'reopened')),
+  notes TEXT,
+  
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX idx_item_logs_order_item ON order_item_logs(order_item_id);
+CREATE INDEX idx_item_logs_created_at ON order_item_logs(created_at);
+
+-- ============================================================
+-- 6. KITCHEN PERFORMANCE METRICS (Daily Rollup)
+-- ============================================================
+CREATE TABLE kitchen_metrics (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id),
+  date DATE NOT NULL,
+  station TEXT,
+  
+  total_orders INTEGER DEFAULT 0,
+  completed_orders INTEGER DEFAULT 0,
+  stale_orders INTEGER DEFAULT 0,
+  
+  avg_prep_time_secs INTEGER,
+  avg_wait_time_secs INTEGER,
+  on_time_rate DECIMAL(5,2),
+  
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now(),
+  
+  UNIQUE(location_id, date, station)
+);
+
+-- ============================================================
+-- 7. KDS SETTINGS
+-- ============================================================
+CREATE TABLE kds_settings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  location_id UUID NOT NULL REFERENCES locations(id) UNIQUE,
+  
+  sound_enabled BOOLEAN DEFAULT true,
+  stale_alert_threshold_mins INTEGER DEFAULT 10,
+  urgent_alert_threshold_mins INTEGER DEFAULT 15,
+  auto_accept_orders BOOLEAN DEFAULT false,
+  queue_penalty_multiplier DECIMAL(3,2) DEFAULT 0.8,
+  base_prep_buffer_mins INTEGER DEFAULT 2,
+  
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- ============================================================
+-- 8. KDS VIEWS (For Efficient Querying)
+-- ============================================================
+
+-- Active orders view (new + preparing)
+CREATE VIEW kds_active_orders AS
+SELECT 
+  o.*,
+  t.table_number,
+  t.table_name,
+  json_agg(
+    json_build_object(
+      'id', oi.id,
+      'menu_item_id', oi.menu_item_id,
+      'name', mi.name,
+      'emoji', mi.emoji,
+      'quantity', oi.quantity,
+      'station', oi.station,
+      'prep_time_mins', oi.prep_time_mins,
+      'prep_status', oi.prep_status,
+      'prepared_at', oi.prepared_at,
+      'modifiers', (
+        SELECT json_agg(
+          json_build_object(
+            'id', im.id,
+            'name', im.name,
+            'price', oim.applied_price
+          )
+        )
+        FROM order_item_modifiers oim
+        JOIN item_modifiers im ON im.id = oim.modifier_id
+        WHERE oim.order_item_id = oi.id
+      )
+    )
+  ) AS items_json
+FROM orders o
+JOIN tables t ON t.id = o.table_id
+JOIN order_items oi ON oi.order_id = o.id
+JOIN menu_items mi ON mi.id = oi.menu_item_id
+WHERE o.status IN ('confirmed', 'preparing')
+  AND o.payment_status = 'paid'
+GROUP BY o.id, t.table_number, t.table_name
+ORDER BY 
+  CASE WHEN o.priority > 0 THEN 0 ELSE 1 END,
+  o.priority DESC,
+  o.created_at ASC;
+
+-- ============================================================
+-- ROW LEVEL SECURITY (RLS) POLICIES - KITCHEN
+-- ============================================================
+
+ALTER TABLE kitchen_stations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE order_item_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kitchen_metrics ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kds_settings ENABLE ROW LEVEL SECURITY;
+
+-- Kitchen staff can view all orders at their location
+CREATE POLICY "Kitchen can view location orders"
+ON orders FOR SELECT
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND status IN ('confirmed', 'preparing', 'ready')
+);
+
+-- Kitchen staff can update orders (accept, mark ready)
+CREATE POLICY "Kitchen can update orders"
+ON orders FOR UPDATE
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  AND status IN ('confirmed', 'preparing')
+)
+WITH CHECK (
+  status IN ('preparing', 'ready')
+);
+
+-- Kitchen staff can update order items (mark prepared)
+CREATE POLICY "Kitchen can update order items"
+ON order_items FOR UPDATE
+USING (
+  EXISTS (
+    SELECT 1 FROM orders o
+    WHERE o.id = order_id
+    AND o.location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+  )
+);
+
+-- Kitchen staff can insert item logs
+CREATE POLICY "Kitchen can insert item logs"
+ON order_item_logs FOR INSERT
+WITH CHECK (
+  staff_id = (current_setting('request.jwt.claims', true)::json->>'sub')::UUID
+);
+
+-- Kitchen staff can view stations
+CREATE POLICY "Kitchen can view stations"
+ON kitchen_stations FOR SELECT
+USING (is_active = true);
+
+-- Kitchen staff can view metrics
+CREATE POLICY "Kitchen can view metrics"
+ON kitchen_metrics FOR SELECT
+USING (
+  location_id = (current_setting('request.jwt.claims', true)::json->>'location_id')::UUID
+);
+
+-- ============================================================
+-- HELPER FUNCTIONS
+-- ============================================================
+
+-- Calculate estimated ready time for an order
+CREATE OR REPLACE FUNCTION calculate_estimated_ready(
+  p_order_id UUID,
+  p_queue_penalty DECIMAL DEFAULT 0.8
+)
+RETURNS TIMESTAMPTZ AS $$
+DECLARE
+  v_max_prep_mins INTEGER;
+  v_queue_depth INTEGER;
+  v_estimated TIMESTAMPTZ;
+BEGIN
+  -- Get max prep time from items
+  SELECT COALESCE(MAX(prep_time_mins), 5)
+  INTO v_max_prep_mins
+  FROM order_items
+  WHERE order_id = p_order_id;
+  
+  -- Get queue depth (other preparing orders)
+  SELECT COUNT(*)
+  INTO v_queue_depth
+  FROM orders
+  WHERE status = 'preparing'
+    AND id != p_order_id;
+  
+  -- Calculate estimated time
+  v_estimated := now() + 
+    ((v_max_prep_mins + (v_queue_depth * p_queue_penalty)) || ' minutes')::INTERVAL;
+  
+  -- Update order
+  UPDATE orders
+  SET estimated_ready_at = v_estimated
+  WHERE id = p_order_id;
+  
+  RETURN v_estimated;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Mark order as accepted by kitchen
+CREATE OR REPLACE FUNCTION accept_order(
+  p_order_id UUID,
+  p_staff_id UUID
+)
+RETURNS JSONB AS $$
+DECLARE
+  v_estimated TIMESTAMPTZ;
+BEGIN
+  -- Update order status
+  UPDATE orders
+  SET status = 'preparing',
+      accepted_by = p_staff_id,
+      accepted_at = now()
+  WHERE id = p_order_id
+    AND status = 'confirmed';
+  
+  -- Calculate ETA
+  SELECT calculate_estimated_ready(p_order_id) INTO v_estimated;
+  
+  -- Log activity
+  INSERT INTO order_item_logs (order_item_id, staff_id, action)
+  SELECT id, p_staff_id, 'started'
+  FROM order_items
+  WHERE order_id = p_order_id;
+  
+  RETURN jsonb_build_object(
+    'success', true,
+    'estimated_ready_at', v_estimated
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Mark individual item as prepared
+CREATE OR REPLACE FUNCTION mark_item_prepared(
+  p_order_item_id UUID,
+  p_staff_id UUID
+)
+RETURNS JSONB AS $$
+BEGIN
+  UPDATE order_items
+  SET prep_status = 'completed',
+      prepared_at = now(),
+      prepared_by = p_staff_id
+  WHERE id = p_order_item_id;
+  
+  INSERT INTO order_item_logs (order_item_id, staff_id, action)
+  VALUES (p_order_item_id, p_staff_id, 'completed');
+  
+  RETURN jsonb_build_object('success', true);
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Mark entire order as ready (all items prepared)
+CREATE OR REPLACE FUNCTION mark_order_ready(
+  p_order_id UUID,
+  p_staff_id UUID
+)
+RETURNS JSONB AS $$
+DECLARE
+  v_all_done BOOLEAN;
+  v_order_number TEXT;
+BEGIN
+  -- Check if all items are prepared
+  SELECT COUNT(*) = 0 INTO v_all_done
+  FROM order_items
+  WHERE order_id = p_order_id
+    AND prep_status != 'completed';
+  
+  IF NOT v_all_done THEN
+    RETURN jsonb_build_object(
+      'success', false,
+      'error', 'Not all items are prepared'
+    );
+  END IF;
+  
+  -- Update order status
+  UPDATE orders
+  SET status = 'ready',
+      ready_at = now()
+  WHERE id = p_order_id
+  RETURNING order_number INTO v_order_number;
+  
+  -- Notify waiters (via trigger)
+  
+  RETURN jsonb_build_object(
+    'success', true,
+    'order_number', v_order_number,
+    'message', 'Order marked ready. Waiters notified.'
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Get kitchen pace metrics
+CREATE OR REPLACE FUNCTION get_kitchen_pace_metrics(
+  p_location_id UUID,
+  p_date DATE DEFAULT CURRENT_DATE
+)
+RETURNS JSONB AS $$
+DECLARE
+  v_avg_prep DECIMAL(5,1);
+  v_queue_depth INTEGER;
+  v_on_time_rate DECIMAL(5,1);
+  v_ready_count INTEGER;
+  v_completed_count INTEGER;
+BEGIN
+  -- Average prep time today
+  SELECT COALESCE(AVG(EXTRACT(EPOCH FROM (ready_at - accepted_at)) / 60), 0)
+  INTO v_avg_prep
+  FROM orders
+  WHERE location_id = p_location_id
+    AND DATE(accepted_at) = p_date
+    AND ready_at IS NOT NULL;
+  
+  -- Current queue depth
+  SELECT COUNT(*)
+  INTO v_queue_depth
+  FROM orders
+  WHERE location_id = p_location_id
+    AND status = 'preparing';
+  
+  -- On-time rate (ready within estimated time)
+  SELECT COALESCE(
+    ROUND(100.0 * COUNT(*) FILTER (WHERE ready_at <= estimated_ready_at) / NULLIF(COUNT(*), 0), 1),
+    100
+  )
+  INTO v_on_time_rate
+  FROM orders
+  WHERE location_id = p_location_id
+    AND DATE(accepted_at) = p_date
+    AND ready_at IS NOT NULL
+    AND estimated_ready_at IS NOT NULL;
+  
+  -- Orders ready for pickup
+  SELECT COUNT(*)
+  INTO v_ready_count
+  FROM orders
+  WHERE location_id = p_location_id
+    AND status = 'ready';
+  
+  -- Completed today
+  SELECT COUNT(*)
+  INTO v_completed_count
+  FROM orders
+  WHERE location_id = p_location_id
+    AND DATE(ready_at) = p_date;
+  
+  RETURN jsonb_build_object(
+    'avg_prep_mins', ROUND(v_avg_prep::NUMERIC, 1),
+    'queue_depth', v_queue_depth,
+    'on_time_rate', v_on_time_rate,
+    'ready_count', v_ready_count,
+    'completed_today', v_completed_count
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+-- ============================================================
+-- TRIGGERS
+-- ============================================================
+
+-- Trigger: When order is marked ready, create waiter notifications
+CREATE OR REPLACE FUNCTION notify_waiters_on_ready()
+RETURNS TRIGGER AS $$
+DECLARE
+  v_table_number TEXT;
+  v_table_name TEXT;
+  v_waiter RECORD;
+BEGIN
+  IF NEW.status = 'ready' AND OLD.status != 'ready' THEN
+    -- Get table info
+    SELECT t.table_number, t.table_name
+    INTO v_table_number, v_table_name
+    FROM tables t
+    WHERE t.id = NEW.table_id;
+    
+    -- Notify all active waiters at this location
+    FOR v_waiter IN
+      SELECT id
+      FROM staff
+      WHERE location_id = NEW.location_id
+        AND role = 'waiter'
+        AND is_active = true
+    LOOP
+      INSERT INTO notifications (staff_id, order_id, type, title, body, data)
+      VALUES (
+        v_waiter.id,
+        NEW.id,
+        'order_ready',
+        'Order Ready for Pickup',
+        format('Order #%s for %s %s is ready!', NEW.order_number, v_table_number, v_table_name),
+        jsonb_build_object(
+          'order_id', NEW.id,
+          'order_number', NEW.order_number,
+          'table_number', v_table_number,
+          'table_name', v_table_name
+        )
+      );
+    END LOOP;
+  END IF;
+  
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trigger_notify_waiters_on_ready
+  AFTER UPDATE ON orders
+  FOR EACH ROW
+  EXECUTE FUNCTION notify_waiters_on_ready();
+
+-- Trigger: Update kitchen metrics daily
+CREATE OR REPLACE FUNCTION update_kitchen_metrics()
+RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO kitchen_metrics (location_id, date, station, total_orders, completed_orders, avg_prep_time_secs)
+  SELECT
+    location_id,
+    CURRENT_DATE,
+    oi.station,
+    COUNT(DISTINCT o.id),
+    COUNT(DISTINCT CASE WHEN o.status = 'ready' THEN o.id END),
+    AVG(EXTRACT(EPOCH FROM (o.ready_at - o.accepted_at)))
+  FROM orders o
+  JOIN order_items oi ON oi.order_id = o.id
+  WHERE DATE(o.created_at) = CURRENT_DATE
+  GROUP BY location_id, oi.station
+  ON CONFLICT (location_id, date, station) DO UPDATE SET
+    total_orders = EXCLUDED.total_orders,
+    completed_orders = EXCLUDED.completed_orders,
+    avg_prep_time_secs = EXCLUDED.avg_prep_time_secs,
+    updated_at = now();
+  
+  RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- ============================================================
+-- REALTIME SUBSCRIPTIONS
+-- ============================================================
+
+-- Enable realtime for KDS-critical tables
+ALTER PUBLICATION supabase_realtime ADD TABLE orders;
+ALTER PUBLICATION supabase_realtime ADD TABLE order_items;
+```
+
+---
+
+### 🔌 API Endpoints (KDS-Specific)
+
+| Endpoint | Method | Purpose | Auth Required |
+|:---|:---|:---|:---|
+| `/api/kds/orders/active` | GET | Fetch active orders (new + preparing) | Kitchen JWT |
+| `/api/kds/orders/:id/accept` | POST | Accept order, start prep timer | Kitchen JWT |
+| `/api/kds/orders/:id/items/:itemId/prepare` | POST | Mark individual item as prepared | Kitchen JWT |
+| `/api/kds/orders/:id/ready` | POST | Mark entire order as ready | Kitchen JWT |
+| `/api/kds/orders/:id/bump` | POST | Bump order priority | Kitchen JWT |
+| `/api/kds/stations` | GET | Fetch available stations | Kitchen JWT |
+| `/api/kds/metrics/pace` | GET | Get real-time kitchen metrics | Kitchen JWT |
+| `/api/kds/settings` | GET/PUT | Get/update KDS settings | Kitchen JWT |
+
+---
+
+### 🏗️ KDS Backend Services
+
+#### 1. Active Orders Service
+
+```typescript
+// GET /api/kds/orders/active
+export async function GET(req: Request) {
+  const kitchen = getKitchenFromJWT(req);
+  
+  const { data: orders, error } = await supabase
+    .from('kds_active_orders')
+    .select('*')
+    .eq('location_id', kitchen.location_id);
+  
+  // Enrich with computed fields
+  const enriched = orders?.map(order => {
+    const now = Date.now();
+    const createdAt = new Date(order.created_at).getTime();
+    const acceptedAt = order.accepted_at ? new Date(order.accepted_at).getTime() : null;
+    const estimatedReady = order.estimated_ready_at ? new Date(order.estimated_ready_at).getTime() : null;
+    
+    return {
+      ...order,
+      age_mins: Math.floor((now - createdAt) / 60000),
+      prep_elapsed_secs: acceptedAt ? Math.floor((now - acceptedAt) / 1000) : 0,
+      is_stale: order.status === 'confirmed' && (now - createdAt) > 3 * 60 * 1000,
+      is_at_risk: order.status === 'preparing' && estimatedReady && (now > estimatedReady * 0.8),
+      is_overdue: order.status === 'preparing' && estimatedReady && (now > estimatedReady),
+      items_done: order.items_json?.filter((i: any) => i.prep_status === 'completed').length || 0,
+      items_total: order.items_json?.length || 0,
+      all_items_done: order.items_json?.every((i: any) => i.prep_status === 'completed') || false
+    };
+  });
+  
+  return Response.json(enriched);
+}
+```
+
+---
+
+#### 2. Accept Order Service
+
+```typescript
+// POST /api/kds/orders/:id/accept
+export async function POST(req: Request, { params }: { params: { id: string } }) {
+  const kitchen = getKitchenFromJWT(req);
+  
+  // Get queue penalty from settings
+  const { data: settings } = await supabase
+    .from('kds_settings')
+    .select('queue_penalty_multiplier')
+    .eq('location_id', kitchen.location_id)
+    .single();
+  
+  const penalty = settings?.queue_penalty_multiplier || 0.8;
+  
+  // Call database function
+  const { data, error } = await supabase
+    .rpc('accept_order', {
+      p_order_id: params.id,
+      p_staff_id: kitchen.sub
+    });
+  
+  if (error) {
+    return Response.json({ error: error.message }, { status: 400 });
+  }
+  
+  // Calculate ETA display
+  const estimatedReady = data.estimated_ready_at;
+  
+  return Response.json({
+    success: true,
+    estimated_ready_at: estimatedReady,
+    estimated_mins: Math.ceil((new Date(estimatedReady).getTime() - Date.now()) / 60000)
+  });
+}
+```
+
+---
+
+#### 3. Mark Item Prepared Service
+
+```typescript
+// POST /api/kds/orders/:orderId/items/:itemId/prepare
+export async function POST(
+  req: Request,
+  { params }: { params: { orderId: string; itemId: string } }
+) {
+  const kitchen = getKitchenFromJWT(req);
+  
+  const { data, error } = await supabase
+    .rpc('mark_item_prepared', {
+      p_order_item_id: params.itemId,
+      p_staff_id: kitchen.sub
+    });
+  
+  if (error) {
+    return Response.json({ error: error.message }, { status: 400 });
+  }
+  
+  return Response.json({ success: true });
+}
+```
+
+---
+
+#### 4. Mark Order Ready Service
+
+```typescript
+// POST /api/kds/orders/:id/ready
+export async function POST(req: Request, { params }: { params: { id: string } }) {
+  const kitchen = getKitchenFromJWT(req);
+  
+  const { data, error } = await supabase
+    .rpc('mark_order_ready', {
+      p_order_id: params.id,
+      p_staff_id: kitchen.sub
+    });
+  
+  if (error) {
+    return Response.json({ error: error.message }, { status: 400 });
+  }
+  
+  if (!data.success) {
+    return Response.json({ error: data.error }, { status: 400 });
+  }
+  
+  return Response.json({
+    success: true,
+    order_number: data.order_number,
+    message: data.message
+  });
+}
+```
+
+---
+
+#### 5. Kitchen Pace Metrics Service
+
+```typescript
+// GET /api/kds/metrics/pace
+export async function GET(req: Request) {
+  const kitchen = getKitchenFromJWT(req);
+  
+  const { data, error } = await supabase
+    .rpc('get_kitchen_pace_metrics', {
+      p_location_id: kitchen.location_id
+    });
+  
+  // Add color coding
+  const enriched = {
+    ...data,
+    avg_prep_color: data.avg_prep_mins < 7 ? 'good' : data.avg_prep_mins < 10 ? 'warn' : 'bad',
+    queue_color: data.queue_depth <= 2 ? 'good' : data.queue_depth <= 4 ? 'warn' : 'bad',
+    on_time_color: data.on_time_rate >= 90 ? 'good' : data.on_time_rate >= 75 ? 'warn' : 'bad'
+  };
+  
+  return Response.json(enriched);
+}
+```
+
+---
+
+### 📊 KDS Backend Summary
+
+| Service | Technology | Purpose |
+|:---|:---|:---|
+| **Active Orders Feed** | Supabase + Realtime | Live order stream |
+| **Accept Order** | Vercel Edge + RPC | Start prep timer, calculate ETA |
+| **Item Tracking** | Vercel Edge + RPC | Per-item preparation status |
+| **Mark Ready** | Vercel Edge + RPC | Complete order, notify waiters |
+| **Pace Metrics** | Supabase RPC | Real-time kitchen performance |
+| **Station Filtering** | Supabase Query | Filter orders by station |
+| **Queue Penalty** | KDS Settings | Dynamic ETA adjustment |
+
+---
+
+This is the complete KDS backend specification. Would you like me to now describe the **Manager Dashboard backend** to complete the full system?
